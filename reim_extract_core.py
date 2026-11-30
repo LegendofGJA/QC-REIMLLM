@@ -17,6 +17,8 @@ from dateutil import parser as dateparser
 # Prompt
 # ─────────────────────────────────────────────────────────────────────────
 
+DEFAULT_PERTALITE_PRICE = 10000
+
 EXTRACTION_PROMPT = """Kamu adalah sistem OCR untuk struk belanja Indonesia.
 Analisis gambar struk ini dan kembalikan HANYA JSON murni (tanpa markdown, tanpa teks tambahan) dengan struktur persis berikut:
 
@@ -24,8 +26,8 @@ Analisis gambar struk ini dan kembalikan HANYA JSON murni (tanpa markdown, tanpa
   "date": "YYYY-MM-DD",
   "time": "HH:MM",
   "type": "bensin" | "parkir" | "drink",
-  "nominal": <angka total akhir struk, tanpa titik/koma/Rp>,
-  "fuel_type": "<nama jenis BBM apa adanya di struk, contoh: Pertalite / Pertamax / Pertamax Turbo, atau null jika bukan bensin>",
+  "nominal": <angka total akhir struk, tanpa titik/koma/Rp; isi 0 jika angka total kosong/tidak tercetak>,
+  "fuel_type": "<nama jenis BBM apa adanya di struk tanpa garis bawah, contoh: Pertalite / Pertamax / Pertamax Turbo, atau null jika bukan bensin>",
   "liters": <jumlah liter sebagai angka, atau null jika tidak ada / bukan bensin>,
   "drink_name": "<jenis/menu minuman yang dibeli, atau null jika bukan drink>",
   "outlet_name": "<nama toko/outlet, contoh Teazzi, atau null jika bukan drink>",
@@ -37,45 +39,115 @@ Aturan klasifikasi "type":
 - Struk parkir -> "parkir"
 - Struk Teazzi atau minuman lain -> "drink"
 
-Ambil "nominal" sebagai TOTAL AKHIR yang benar-benar dibayar pada struk.
+Ambil "nominal" sebagai TOTAL AKHIR yang benar-benar dibayar pada struk. Jika baris TOTAL kosong/tidak tercetak di struk, isi 0 (jangan mengarang nominal).
 Tanggal WAJIB diambil dari tanggal transaksi yang tertera di struk, bukan diasumsikan.
-"time" WAJIB diisi jam transaksi (format 24 jam "HH:MM") jika struk mencantumkan jam.
+"time" WAJIB diisi jam transaksi (format 24 jam "HH:MM" atau "HH:MM:SS") jika struk mencantumkan jam.
 Jika struk TIDAK mencantumkan jam sama sekali, isi "time" dengan null. Jangan mengarang jam.
 Kembalikan JSON murni saja, tidak ada teks lain sebelum atau sesudahnya."""
 
-FLAZZ_PROMPT = """Kamu adalah sistem OCR untuk screenshot riwayat transaksi e-money (Flazz/BCA).
-Gambar ini berisi DAFTAR transaksi (mungkin banyak baris). Ekstrak SEMUA baris transaksi.
+FLAZZ_PROMPT = """Kamu adalah sistem OCR untuk screenshot riwayat transaksi e-money (myBCA Flazz maupun tabel mutasi Copilot/e-money).
+Gambar ini berisi DAFTAR transaksi (mungkin banyak baris). Ekstrak SEMUA baris transaksi saja.
 
 Kembalikan HANYA JSON array murni (tanpa markdown), setiap elemen:
 
 {
   "date": "YYYY-MM-DD",
   "time": "HH:MM",
-  "label": "<teks baris transaksi apa adanya, misal: Parking, Top Up, Merchant name>",
-  "nominal": <angka nominal transaksi, tanpa titik/koma/Rp>,
+  "label": "<jenis/teks baris transaksi apa adanya, misal: Parking, Parkir, Pembayaran, Top Up, Isi ulang>",
+  "location": "<isi kolom LOKASI apa adanya jika ada, atau null jika kosong / '—' / '-' / tidak ada kolom lokasi>",
+  "nominal": <angka positif dari kolom NOMINAL transaksi, tanpa titik/koma/Rp/tanda minus; JANGAN ambil kolom SALDO>,
   "is_topup": true|false
 }
 
 Aturan:
-- "is_topup" true hanya jika baris itu top up / isi saldo / topup; sisanya false.
-- Baris "Parking" biasanya adalah pembayaran parkir.
-- Ambil tanggal sesuai baris transaksi (format mungkin "06 Jul 2026").
-- "time" diisi jam transaksi ("HH:MM", 24 jam) jika screenshot mencantumkan jam.
-  Jika tidak ada jam pada baris tsb, isi null. Jangan mengarang jam.
+- "is_topup" true jika baris itu Top Up / Isi ulang / Isi saldo / nominal bertanda positif (+Rp); false untuk pengeluaran (Parking, Parkir, Pembayaran, -Rp).
+- ABAIKAN dan JANGAN masukkan baris header tabel atau baris ringkasan bawah seperti "Total isi ulang" atau "Total pengeluaran".
+- Ambil angka dari kolom NOMINAL (bukan SALDO), ubah jadi angka positif murni (misal "-Rp 13.000" -> 13000, "IDR 4,000.00" -> 4000).
+- Jika gambar adalah tabel mutasi (seperti Copilot) dengan kolom LOKASI, salin nama lokasinya ke "location". Jika kolom LOKASI bernilai "—" / "-" atau gambar adalah riwayat myBCA Flazz tanpa nama tempat, isi "location" dengan null.
+- Ambil tanggal sesuai baris transaksi (format bisa "06 Oct 2026" atau "31/10/2026", konversi ke "YYYY-MM-DD").
+- "time" diisi jam transaksi ("HH:MM" atau "HH:MM:SS", 24 jam) jika screenshot mencantumkan jam. Jika tidak ada jam pada baris tsb, isi null. Jangan mengarang jam.
 - Urutkan elemen array sesuai urutan tampil di screenshot.
 - Kembalikan JSON array murni saja, tidak ada teks lain sebelum/sesudahnya."""
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# Description per kategori (logika dipastikan di Python, bukan di model)
+# Pembersihan teks & Description per kategori (logika dipastikan di Python)
 # ─────────────────────────────────────────────────────────────────────────
+
+_LOCATION_PLACEHOLDERS = {
+    "", "-", "—", "–", "--", "n/a", "na", "null", "none",
+    "parking", "parkir", "pembayaran", "kartu",
+}
+
+
+def _clean_fuel_type(raw) -> str:
+    """Rapikan nama BBM: hilangkan underscore (PERTAMAX_TURBO -> PERTAMAX TURBO)."""
+    if not raw:
+        return ""
+    text = str(raw).replace("_", " ")
+    return " ".join(text.split()).strip()
+
+
+def _clean_location(raw) -> str:
+    """Rapikan nama lokasi dari struk/Copilot/EXIF. Mengembalikan '' jika kosong/placeholder."""
+    if raw is None:
+        return ""
+    text = " ".join(str(raw).split()).strip()
+    if text.lower() in _LOCATION_PLACEHOLDERS:
+        return ""
+    # Bersihkan awalan "Parkir " / "Parking " (mis. "Parkir The Park Pejaten" -> "The Park Pejaten").
+    stripped = re.sub(r"^(?:parkir|parking)\s+", "", text, flags=re.IGNORECASE).strip()
+    if stripped and stripped.lower() not in _LOCATION_PLACEHOLDERS:
+        text = stripped
+    if text.lower() in _LOCATION_PLACEHOLDERS:
+        return ""
+    return text
+
+
+def extract_liters_from_description(description: str):
+    """Ekstrak angka liter dari teks description bensin (mis. 'PERTAMAX TURBO 2.551 Liter' -> 2.551)."""
+    if not description:
+        return None
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:liter|ltr|l)\b", str(description), flags=re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1).replace(",", "."))
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def compute_pertalite_amount(
+    category: str,
+    description: str,
+    nominal,
+    pertalite_price: float = DEFAULT_PERTALITE_PRICE,
+) -> float:
+    """Hitung nominal setara harga Pertalite (Kolom F).
+
+    - parkir, drink, dan bensin PERTALITE -> sama dengan nominal aktual (Kolom E).
+    - bensin non-Pertalite (PERTAMAX, PERTAMAX TURBO, dll.) -> round(liter * pertalite_price).
+    - Jika liter tidak ditemukan di description -> fallback ke nominal aktual.
+    """
+    nom = parse_nominal(nominal)
+    cat = (category or "").strip().lower()
+    if cat != "bensin":
+        return nom
+    desc = (description or "").strip()
+    if "pertalite" in desc.lower():
+        return nom
+    liters = extract_liters_from_description(desc)
+    if liters is not None and pertalite_price and pertalite_price > 0:
+        return float(round(liters * float(pertalite_price)))
+    return nom
 
 
 def build_description(item: dict) -> str:
     itype = (item.get("type") or "").strip().lower()
 
     if itype == "bensin":
-        fuel = (item.get("fuel_type") or "").strip()
+        fuel = _clean_fuel_type(item.get("fuel_type"))
         liters = item.get("liters")
         if not fuel:
             return "-"
@@ -94,7 +166,7 @@ def build_description(item: dict) -> str:
         return " - ".join(parts) if parts else "-"
 
     if itype == "parkir":
-        loc = (item.get("location_name") or "").strip()
+        loc = _clean_location(item.get("location_name"))
         return loc if loc else "-"
 
     return "-"
@@ -243,6 +315,11 @@ def parse_time_safe(raw):
         return None
     if isinstance(raw, (int, float)):
         return None
+    import datetime as _dt
+    if isinstance(raw, _dt.timedelta):
+        return raw
+    if isinstance(raw, _dt.time):
+        return timedelta(hours=raw.hour, minutes=raw.minute, seconds=raw.second)
     text = str(raw).strip()
     if not text:
         return None
@@ -256,16 +333,66 @@ def parse_time_safe(raw):
 
 
 def parse_nominal(value):
-    """Nominal -> float. Abaikan titik/koma/Rp, pertahankan tanda minus."""
-    if value is None:
+    """Nominal -> float positif.
+
+    Menangani format Rupiah/Indonesia maupun internasional:
+      - "-Rp 13.000" / "Rp 13.000" / "13.000" -> 13000.0
+      - "1.250.000" -> 1250000.0
+      - "IDR 4,000.00" -> 4000.0
+      - "Rp 4.000,00" -> 4000.0
+      - -13000 / 13000 -> 13000.0
+    """
+    import math
+
+    if value is None or _is_na(value):
+        return 0.0
+    if isinstance(value, bool):
         return 0.0
     if isinstance(value, (int, float)):
-        return float(value)
-    cleaned = re.sub(r"[^\d.\-]", "", str(value))
-    if cleaned in ("", "-", ".", "-."):
+        fval = float(value)
+        return 0.0 if (math.isnan(fval) or math.isinf(fval)) else abs(fval)
+
+    text = str(value).strip()
+    if not text:
         return 0.0
+
+    # Ambil hanya digit dan pemisah titik/koma (buang Rp, IDR, spasi, minus/plus).
+    cleaned = re.sub(r"[^\d.,]", "", text)
+    if not cleaned or not re.search(r"\d", cleaned):
+        return 0.0
+
+    has_dot = "." in cleaned
+    has_comma = "," in cleaned
+
+    if has_dot and has_comma:
+        # Pemisah paling kanan adalah desimal, sisanya pemisah ribuan.
+        if cleaned.rfind(".") > cleaned.rfind(","):
+            num_str = cleaned.replace(",", "")
+        else:
+            num_str = cleaned.replace(".", "").replace(",", ".")
+    elif has_dot:
+        parts = cleaned.split(".")
+        if len(parts) > 2:
+            # Lebih dari satu titik (mis. 1.250.000) -> pemisah ribuan.
+            num_str = "".join(parts)
+        elif len(parts) == 2 and len(parts[1]) == 3:
+            # Tepat 3 digit setelah titik (mis. 13.000, 9.500) -> ribuan Indonesia.
+            num_str = "".join(parts)
+        else:
+            num_str = cleaned
+    elif has_comma:
+        parts = cleaned.split(",")
+        if len(parts) > 2:
+            num_str = "".join(parts)
+        elif len(parts) == 2 and len(parts[1]) == 3:
+            num_str = "".join(parts)
+        else:
+            num_str = cleaned.replace(",", ".")
+    else:
+        num_str = cleaned
+
     try:
-        return float(cleaned)
+        return abs(float(num_str))
     except ValueError:
         return 0.0
 
@@ -344,15 +471,15 @@ def receipt_sort_key(parsed: dict):
     if not isinstance(parsed, dict):
         return _sort_datetime({})
     item = {
-        "date": parse_date_safe(parsed.get("date")),
+        "date": _as_date(parsed.get("date")),
         "time": parse_time_safe(parsed.get("time")),
     }
     return _sort_datetime(item)
 
 
 def build_rows(extracted_items: list) -> list:
-    """Ubah daftar hasil struk menjadi list dict (date, category, description,
-    nominal) dan urutkan kronologis berdasarkan tanggal + jam (timestamp).
+    """Ubah daftar hasil struk menjadi DataFrame (date, time, category, description,
+    nominal, location_name) dan urutkan kronologis berdasarkan tanggal + jam.
     Baris tanpa tanggal diletakkan di akhir."""
     import pandas as pd
 
@@ -360,12 +487,12 @@ def build_rows(extracted_items: list) -> list:
     for item in extracted_items:
         rows.append(
             {
-                "date": parse_date_safe(item.get("date")),
+                "date": _as_date(item.get("date")),
                 "time": parse_time_safe(item.get("time")),
                 "category": (item.get("type") or "-").strip().lower(),
                 "description": build_description(item),
                 "nominal": parse_nominal(item.get("nominal")),
-                "location_name": (item.get("location_name") or "").strip(),
+                "location_name": _clean_location(item.get("location_name")),
             }
         )
 
@@ -382,131 +509,392 @@ def build_rows(extracted_items: list) -> list:
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# Flazz: normalisasi + dedup + skip topup
+# Flazz & Copilot e-money: normalisasi + dedup lintas sumber + skip topup
 # ─────────────────────────────────────────────────────────────────────────
+
+_TOPUP_KEYWORDS = ("top up", "topup", "top-up", "top_up", "isi saldo", "isi ulang")
+_SUMMARY_KEYWORDS = (
+    "total isi ulang",
+    "total pengeluaran",
+    "total transaksi",
+    "grand total",
+    "subtotal",
+)
 
 
 def _is_topup(row: dict) -> bool:
     if row.get("is_topup") is True:
         return True
     label = (row.get("label") or "").strip().lower()
-    return "top up" in label or "topup" in label or "top-up" in label or "isi saldo" in label
+    loc = (row.get("location") or "").strip().lower()
+    combined = f"{label} {loc}"
+    if any(kw in combined for kw in _TOPUP_KEYWORDS):
+        return True
+    raw_nom = row.get("nominal")
+    if isinstance(raw_nom, str) and raw_nom.strip().startswith("+"):
+        return True
+    return False
+
+
+def _is_summary_row(row: dict) -> bool:
+    if row.get("is_summary") is True:
+        return True
+    label = (row.get("label") or "").strip().lower()
+    loc = (row.get("location") or "").strip().lower()
+    for text in (label, loc):
+        if not text:
+            continue
+        if any(kw in text for kw in _SUMMARY_KEYWORDS) or text.startswith("total "):
+            return True
+    return False
+
+
+def _times_compatible(t1, t2, max_diff_sec: int = 300) -> bool:
+    """True jika dua waktu cocok: salah satu kosong, atau selisih <= max_diff_sec."""
+    s1 = _time_seconds(t1)
+    s2 = _time_seconds(t2)
+    if s1 < 0 or s2 < 0:
+        return True
+    return abs(s1 - s2) <= max_diff_sec
+
+
+def _time_diff_or_inf(t1, t2) -> int:
+    s1 = _time_seconds(t1)
+    s2 = _time_seconds(t2)
+    if s1 < 0 or s2 < 0:
+        return 10**9
+    return abs(s1 - s2)
+
+
+def _pick_better_location(loc_a: str, loc_b: str) -> str:
+    """Pilih nama lokasi terbaik di antara dua kandidat yang sudah dibersihkan."""
+    a = _clean_location(loc_a)
+    b = _clean_location(loc_b)
+    if not a:
+        return b
+    if not b:
+        return a
+    # Jika salah satu terpotong dengan '...', utamakan yang tidak terpotong.
+    a_trunc = a.endswith("...") or a.endswith("…")
+    b_trunc = b.endswith("...") or b.endswith("…")
+    if a_trunc and not b_trunc:
+        return b
+    if b_trunc and not a_trunc:
+        return a
+    return a
 
 
 def normalise_flazz_rows(flazz_items: list) -> list:
-    """Buang baris Top Up, lalu kembalikan baris parkir (label mengandung
-    'park') sebagai list dict {date, nominal, label, is_parking}.
+    """Buang baris Top Up / Isi ulang / ringkasan total, lalu kembalikan baris
+    pengeluaran sebagai list dict {date, time, nominal, label, location, is_parking}.
 
     flazz_items bisa berupa list flat (dict), ataupun list[list[dict]]
     (per-screenshot). Untuk flat, diperlakukan sebagai satu screenshot."""
-    if flazz_items and isinstance(flazz_items[0], list):
+    if not flazz_items:
+        return []
+    if isinstance(flazz_items[0], list):
         per_file = flazz_items
     else:
         per_file = [flazz_items]
 
     result = []
     for items in per_file:
+        if not isinstance(items, list):
+            continue
         for it in items:
-            if _is_topup(it):
+            if not isinstance(it, dict):
+                continue
+            if _is_topup(it) or _is_summary_row(it):
+                continue
+            nominal = parse_nominal(it.get("nominal"))
+            if nominal <= 0:
                 continue
             label = (it.get("label") or "").strip()
+            location = _clean_location(it.get("location") or it.get("location_name"))
             is_parking = "park" in label.lower()
             result.append(
                 {
-                    "date": parse_date_safe(it.get("date")),
+                    "date": _as_date(it.get("date")),
                     "time": parse_time_safe(it.get("time")),
-                    "nominal": parse_nominal(it.get("nominal")),
+                    "nominal": nominal,
                     "label": label,
+                    "location": location,
                     "is_parking": is_parking,
                 }
             )
     return result
 
 
-def dedupe_flazz_against_receipts(flazz_rows: list, receipt_rows: list) -> tuple:
-    """Cocokkan baris Flazz 'parkir' ke struk parkir fisik berdasar
-    (tanggal, nominal). Baris yang match persis di-SKIP (sudah terwakili struk).
+def _dedupe_emoney_across_files(per_file: list, max_time_diff_sec: int = 300) -> tuple:
+    """Dedup baris e-money lintas screenshot (myBCA Flazz ↔ SS Copilot ↔ overlap SS).
+
+    - Dua baris dari screenshot BERBEDA dengan (date, nominal) sama dan selisih jam
+      <= max_time_diff_sec digabung jadi 1 baris, sambil mempertahankan nama
+      lokasi yang tersedia (mis. LOKASI dari SS Copilot mengalahkan '-' dari Flazz).
+    - Dua baris berbeda di dalam SATU screenshot tidak saling menghapus.
+
+    Return (canonical_rows, skipped_count, matched_pairs).
+    """
+    merged = []
+    skipped = 0
+    matched = []
+
+    for file_idx, items in enumerate(per_file):
+        for it in items:
+            d = it.get("date")
+            nom = round(float(it.get("nominal") or 0), 2)
+            t = it.get("time")
+
+            best_idx = None
+            best_score = None
+            if d is not None:
+                for idx, m in enumerate(merged):
+                    if file_idx in m["_files"]:
+                        continue
+                    if m["date"] != d or round(float(m["nominal"]), 2) != nom:
+                        continue
+                    if not _times_compatible(m["time"], t, max_time_diff_sec):
+                        continue
+                    diff = _time_diff_or_inf(m["time"], t)
+                    if best_score is None or diff < best_score:
+                        best_score = diff
+                        best_idx = idx
+
+            if best_idx is not None:
+                m = merged[best_idx]
+                m["_files"].add(file_idx)
+                m["location"] = _pick_better_location(m["location"], it.get("location", ""))
+                if m["time"] is None and t is not None:
+                    m["time"] = t
+                if it.get("is_parking"):
+                    m["is_parking"] = True
+                skipped += 1
+                matched.append((d, it["nominal"]))
+            else:
+                entry = dict(it)
+                entry["_files"] = {file_idx}
+                merged.append(entry)
+
+    cleaned = []
+    for m in merged:
+        m.pop("_files", None)
+        cleaned.append(m)
+    return cleaned, skipped, matched
+
+
+def dedupe_flazz_against_receipts(
+    flazz_rows: list,
+    receipt_rows: list,
+    max_time_diff_sec: int = 300,
+) -> tuple:
+    """Cocokkan baris e-money (myBCA Flazz & SS Copilot) antar-screenshot dan ke
+    struk parkir fisik secara 1-lawan-1 (sadar tanggal, nominal, & jam).
 
     flazz_rows dapat berupa:
       - list flat dict (hasil normalise_flazz_rows), atau
       - list[list[dict]] (per screenshot).
 
-    Dedup antar-screenshot: bila N screenshot tumpang tindih menangkap riwayat
-    yang sama, satu transaksi (date, nominal) legal muncul hingga N kali — tapi
-    sebenarnya transaksi yang sama. Jadi jumlah maksimum kejadian suatu key
-    dalam SATU screenshot dipakai sebagai "jumlah asli"; selebihnya di-skip.
+    receipt_rows: list dict hasil build_rows (memiliki date, time, category, nominal).
 
-    receipt_rows: list dict hasil build_rows (memiliki date, category, nominal).
-
-    Return (kept: list[flazz_rows], skipped: int, matched_pairs: list[tuple]).
+    Return (kept: list[dict], skipped: int, matched_pairs: list[tuple]).
     """
-    if flazz_rows and isinstance(flazz_rows[0], list):
-        per_file = flazz_rows
+    if not flazz_rows:
+        return [], 0, []
+    if isinstance(flazz_rows[0], list):
+        per_file = [normalise_flazz_rows(items) for items in flazz_rows]
     else:
-        per_file = [flazz_rows]
+        per_file = [normalise_flazz_rows(flazz_rows)]
 
-    # Normalisasi internal: buang Top Up + tandai is_parking per baris.
-    per_file = [normalise_flazz_rows(items) for items in per_file]
+    # 1) Dedup lintas screenshot e-money (Flazz <-> Copilot <-> overlap SS),
+    #    mempertahankan lokasi terbaik yang tersedia.
+    canonical, skipped, matched = _dedupe_emoney_across_files(
+        per_file, max_time_diff_sec=max_time_diff_sec
+    )
 
-    # Flatten + lampirkan index file asal untuk hitung count per-file.
-    receipts = [
-        r
-        for r in receipt_rows
-        if (r.get("category") or "") == "parkir" and r.get("date") and r.get("nominal")
-    ]
-    receipt_pairs = {
-        (r["date"], round(float(r["nominal"]), 2)) for r in receipts
-    }
-
-    def _key(fr):
-        return (fr["date"], round(float(fr["nominal"]), 2))
-
-    # Hitung berapa kali tiap key muncul di dalam SATU screenshot (maksimum).
-    key_max_in_single = {}
-    for items in per_file:
-        src_counts = {}
-        for it in items:
-            if not it.get("is_parking") or not it.get("date"):
-                continue
-            k = _key(it)
-            src_counts[k] = src_counts.get(k, 0) + 1
-        for k, c in src_counts.items():
-            if c > key_max_in_single.get(k, 0):
-                key_max_in_single[k] = c
-
-    # Flatten dengan urutan stabil (file per file).
-    flattened = []
-    for items in per_file:
-        for it in items:
-            flattened.append(it)
+    # 2) Cocokkan 1-lawan-1 terhadap struk parkir fisik.
+    receipt_candidates = []
+    for idx, r in enumerate(receipt_rows or []):
+        if (r.get("category") or r.get("type") or "").strip().lower() != "parkir":
+            continue
+        rd = _as_date(r.get("date"))
+        rnom = parse_nominal(r.get("nominal"))
+        if rd is None or rnom <= 0:
+            continue
+        receipt_candidates.append(
+            {
+                "idx": idx,
+                "date": rd,
+                "time": parse_time_safe(r.get("time")),
+                "nominal": round(rnom, 2),
+                "used": False,
+            }
+        )
 
     kept = []
-    skipped = 0
-    matched = []
-    seen = {}
-    for fr in flattened:
-        if not fr["is_parking"]:
-            kept.append(fr)
-            continue
-        key = _key(fr)
+    for fr in canonical:
+        d = fr.get("date")
+        nom = round(float(fr.get("nominal") or 0), 2)
+        t = fr.get("time")
 
-        # 1) Sudah terwakili struk parkir fisik -> skip.
-        if fr["date"] and key in receipt_pairs:
+        best_rc = None
+        best_score = None
+        if d is not None:
+            for rc in receipt_candidates:
+                if rc["used"]:
+                    continue
+                if rc["date"] != d or rc["nominal"] != nom:
+                    continue
+                if not _times_compatible(rc["time"], t, max_time_diff_sec):
+                    continue
+                diff = _time_diff_or_inf(rc["time"], t)
+                if best_score is None or diff < best_score:
+                    best_score = diff
+                    best_rc = rc
+
+        if best_rc is not None:
+            best_rc["used"] = True
             skipped += 1
-            matched.append((fr["date"], fr["nominal"]))
-            continue
-
-        if not fr["date"]:
+            matched.append((d, fr["nominal"]))
+        else:
             kept.append(fr)
-            continue
 
-        # 2) Dedup antar-screenshot: izinkan sampai jumlah max dalam 1 screenshot.
-        allow = key_max_in_single.get(key, 1)
-        already = seen.get(key, 0)
-        if already >= allow:
-            skipped += 1
-            matched.append((fr["date"], fr["nominal"]))
-            continue
-        seen[key] = already + 1
-        kept.append(fr)
     return kept, skipped, matched
+
+
+def merge_receipts_and_flazz(
+    extracted_items: list,
+    flazz_items_by_file: list,
+    max_time_diff_sec: int = 300,
+) -> tuple:
+    """Gabungkan struk fisik + screenshot myBCA Flazz + tabel Copilot secara cerdas.
+
+    Prioritas lokasi saat transaksi yang sama muncul di beberapa sumber:
+      1. Nama lokasi dari OCR Struk Kertas
+      2. Kolom LOKASI dari SS Copilot
+      3. EXIF GPS foto struk (`_exif_location`)
+      4. "-"
+
+    Kasus struk parkir fisik dengan TOTAL kosong/0 (mis. Baywalk Pluit):
+      - Dicocokkan berdasarkan tanggal + selisih jam berdekatan (<= max_time_diff_sec)
+        dengan baris e-money untuk mengisi nominal sekaligus mencegah duplikat.
+
+    Return (final_items, flazz_kept, flazz_skipped, matched, stats).
+    """
+    receipts = [dict(it) for it in (extracted_items or []) if isinstance(it, dict)]
+
+    if not flazz_items_by_file:
+        per_file = []
+    elif isinstance(flazz_items_by_file[0], list):
+        per_file = [normalise_flazz_rows(items) for items in flazz_items_by_file]
+    else:
+        per_file = [normalise_flazz_rows(flazz_items_by_file)]
+
+    # 1) Dedup lintas screenshot e-money (myBCA Flazz <-> SS Copilot <-> overlap SS).
+    canonical, skipped, matched = _dedupe_emoney_across_files(
+        per_file, max_time_diff_sec=max_time_diff_sec
+    )
+
+    stats = {
+        "enriched_nominal": 0,
+        "enriched_location_copilot": 0,
+        "enriched_location_exif": 0,
+    }
+
+    used_emoney = set()
+
+    # 2a) Cocokkan struk parkir yang punya nominal > 0 (1-lawan-1, sadar jam).
+    for r in receipts:
+        if (r.get("type") or "").strip().lower() != "parkir":
+            continue
+        rd = _as_date(r.get("date"))
+        rnom = parse_nominal(r.get("nominal"))
+        rt = parse_time_safe(r.get("time"))
+        if rd is None or rnom <= 0:
+            continue
+
+        best_idx = None
+        best_score = None
+        for idx, fr in enumerate(canonical):
+            if idx in used_emoney:
+                continue
+            if fr["date"] != rd or round(float(fr["nominal"]), 2) != round(rnom, 2):
+                continue
+            if not _times_compatible(rt, fr["time"], max_time_diff_sec):
+                continue
+            diff = _time_diff_or_inf(rt, fr["time"])
+            if best_score is None or diff < best_score:
+                best_score = diff
+                best_idx = idx
+
+        if best_idx is not None:
+            fr = canonical[best_idx]
+            used_emoney.add(best_idx)
+            skipped += 1
+            matched.append((rd, rnom))
+            # Prioritas lokasi: OCR struk > SS Copilot.
+            if not _clean_location(r.get("location_name")) and fr.get("location"):
+                r["location_name"] = fr["location"]
+                stats["enriched_location_copilot"] += 1
+
+    # 2b) Cocokkan struk parkir yang nominalnya kosong/0 berdasarkan tanggal + jam dekat.
+    for r in receipts:
+        if (r.get("type") or "").strip().lower() != "parkir":
+            continue
+        rd = _as_date(r.get("date"))
+        rnom = parse_nominal(r.get("nominal"))
+        rt = parse_time_safe(r.get("time"))
+        if rd is None or rnom > 0 or _time_seconds(rt) < 0:
+            continue
+
+        best_idx = None
+        best_score = None
+        for idx, fr in enumerate(canonical):
+            if idx in used_emoney:
+                continue
+            if fr["date"] != rd or fr["nominal"] <= 0:
+                continue
+            if _time_seconds(fr["time"]) < 0:
+                continue
+            diff = _time_diff_or_inf(rt, fr["time"])
+            if diff <= max_time_diff_sec and (best_score is None or diff < best_score):
+                best_score = diff
+                best_idx = idx
+
+        if best_idx is not None:
+            fr = canonical[best_idx]
+            used_emoney.add(best_idx)
+            r["nominal"] = fr["nominal"]
+            stats["enriched_nominal"] += 1
+            skipped += 1
+            matched.append((rd, fr["nominal"]))
+            if not _clean_location(r.get("location_name")) and fr.get("location"):
+                r["location_name"] = fr["location"]
+                stats["enriched_location_copilot"] += 1
+
+    # 3) Fallback EXIF GPS hanya jika lokasi masih kosong setelah cek Struk & SS Copilot.
+    for r in receipts:
+        if (r.get("type") or "").strip().lower() == "parkir":
+            if not _clean_location(r.get("location_name")):
+                exif_loc = _clean_location(r.get("_exif_location"))
+                if exif_loc:
+                    r["location_name"] = exif_loc
+                    stats["enriched_location_exif"] += 1
+        r.pop("_exif_location", None)
+
+    # 4) Baris e-money tersisa -> jadi baris parkir dengan lokasi terbaik (Copilot atau "-").
+    flazz_kept = [fr for idx, fr in enumerate(canonical) if idx not in used_emoney]
+    flazz_as_receipts = []
+    for fr in flazz_kept:
+        loc = fr.get("location") or "-"
+        flazz_as_receipts.append(
+            {
+                "date": fr["date"],
+                "time": fr.get("time"),
+                "type": "parkir",
+                "nominal": fr["nominal"],
+                "location_name": loc,
+            }
+        )
+
+    final_items = receipts + flazz_as_receipts
+    return final_items, flazz_kept, skipped, matched, stats
