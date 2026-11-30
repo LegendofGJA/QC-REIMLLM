@@ -9,13 +9,21 @@ Menangani:
   - total otomatis (formula SUM).
 """
 
+import calendar
+from collections import Counter
 import io
 import os
 import re
 import zipfile
-from datetime import date
+from datetime import date, datetime
 
 import openpyxl
+
+from reim_extract_core import (
+    DEFAULT_PERTALITE_PRICE,
+    _as_date,
+    compute_pertalite_amount,
+)
 
 TEMPLATE_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -161,10 +169,40 @@ def _is_na(v):
         return False
 
 
-def fill_excel_template(df, template_path: str, header_info: dict) -> bytes:
+def _copy_cell_style(src_cell, dst_cell) -> None:
+    dst_cell.number_format = src_cell.number_format
+    if src_cell.has_style:
+        dst_cell.font = src_cell.font.copy()
+        dst_cell.border = src_cell.border.copy()
+        dst_cell.fill = src_cell.fill.copy()
+        dst_cell.alignment = src_cell.alignment.copy()
+
+
+def _month_period_bounds(valid_dates: list) -> tuple:
+    """Hitung awal & akhir bulan dari bulan dominan pada daftar tanggal."""
+    if not valid_dates:
+        today = date.today()
+        last_day = calendar.monthrange(today.year, today.month)[1]
+        return date(today.year, today.month, 1), date(today.year, today.month, last_day)
+
+    counts = Counter((d.year, d.month) for d in valid_dates)
+    # Pilih (tahun, bulan) terbanyak; jika seri, pilih bulan paling baru.
+    year, month = max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, 1), date(year, month, last_day)
+
+
+def fill_excel_template(
+    df,
+    template_path: str,
+    header_info: dict,
+    include_pertalite_col: bool = True,
+    pertalite_price: float = DEFAULT_PERTALITE_PRICE,
+) -> bytes:
     wb = openpyxl.load_workbook(template_path)
     ws = wb[SHEET_NAME]
 
+    header_info = header_info or {}
     if header_info.get("name"):
         ws["C6"] = header_info["name"]
     if header_info.get("department"):
@@ -174,17 +212,14 @@ def fill_excel_template(df, template_path: str, header_info: dict) -> bytes:
     if header_info.get("bank_acc"):
         ws["C9"] = header_info["bank_acc"]
 
-    # Periode E6 = timestamp struk/transaksi pertama, E7 = terakhir
-    # (baris sudah terurut kronologis; jam hanya penentu urutan, sel menampilkan tanggal).
-    if not df.empty:
-        valid_dates = [d for d in df["date"] if d and not _is_na(d)]
-        if valid_dates:
-            period_start = valid_dates[0]
-            period_end = valid_dates[-1]
-        else:
-            period_start = period_end = date.today()
-    else:
-        period_start = period_end = date.today()
+    # Periode E6 = awal bulan, E7 = akhir bulan (dari bulan dominan data).
+    valid_dates = []
+    if not df.empty and "date" in df.columns:
+        for raw_d in df["date"]:
+            d = _as_date(raw_d)
+            if d:
+                valid_dates.append(d)
+    period_start, period_end = _month_period_bounds(valid_dates)
     for cell, val in (("E6", period_start), ("E7", period_end)):
         ws[cell].number_format = "d mmm yyyy"
         ws[cell] = val
@@ -199,31 +234,50 @@ def fill_excel_template(df, template_path: str, header_info: dict) -> bytes:
             src_row = DATA_END_ROW_DEFAULT
             dst_row = DATA_END_ROW_DEFAULT + 1 + i
             for col in range(2, 6):
-                src_cell = ws.cell(row=src_row, column=col)
-                dst_cell = ws.cell(row=dst_row, column=col)
-                dst_cell.number_format = src_cell.number_format
-                dst_cell.font = src_cell.font.copy()
-                dst_cell.border = src_cell.border.copy()
-                dst_cell.fill = src_cell.fill.copy()
-                dst_cell.alignment = src_cell.alignment.copy()
+                _copy_cell_style(
+                    ws.cell(row=src_row, column=col),
+                    ws.cell(row=dst_row, column=col),
+                )
         total_row = TOTAL_ROW_DEFAULT + extra
         data_end_row = DATA_END_ROW_DEFAULT + extra
     else:
         total_row = TOTAL_ROW_DEFAULT
         data_end_row = DATA_END_ROW_DEFAULT
 
-    for i, row in df.iterrows():
+    for i, (_, row) in enumerate(df.iterrows()):
         r = DATA_START_ROW + i
-        d = row["date"]
+        d = _as_date(row.get("date"))
+        cat = row.get("category")
+        desc = row.get("description")
+        nom = row.get("nominal")
+
         ws.cell(row=r, column=2, value=d)
         if d:
             ws.cell(row=r, column=2).number_format = "d mmm yyyy"
-        ws.cell(row=r, column=3, value=row["category"])
-        ws.cell(row=r, column=4, value=row["description"])
-        ws.cell(row=r, column=5, value=row["nominal"])
-        ws.cell(row=r, column=5).number_format = "#,##0"
+        ws.cell(row=r, column=3, value=cat)
+        ws.cell(row=r, column=4, value=desc)
+        e_cell = ws.cell(row=r, column=5, value=nom)
+        e_cell.number_format = "#,##0"
 
-    ws.cell(row=total_row, column=5, value=f"=SUM(E{DATA_START_ROW}:E{data_end_row})")
+        if include_pertalite_col:
+            pertalite_val = compute_pertalite_amount(
+                cat, desc, nom, pertalite_price=pertalite_price
+            )
+            f_cell = ws.cell(row=r, column=6, value=pertalite_val)
+            _copy_cell_style(e_cell, f_cell)
+            f_cell.number_format = "#,##0"
+
+    e_total = ws.cell(row=total_row, column=5, value=f"=SUM(E{DATA_START_ROW}:E{data_end_row})")
+
+    if include_pertalite_col:
+        f_total = ws.cell(row=total_row, column=6, value=f"=SUM(F{DATA_START_ROW}:F{data_end_row})")
+        _copy_cell_style(e_total, f_total)
+        f_total.number_format = "#,##0"
+
+        f_label = ws.cell(row=total_row + 1, column=6, value="harga pertalite")
+        if e_total.has_style:
+            f_label.font = e_total.font.copy()
+        ws.column_dimensions["F"].width = 20
 
     buf = io.BytesIO()
     wb.save(buf)
