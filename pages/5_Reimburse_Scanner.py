@@ -15,7 +15,17 @@ from datetime import date
 import streamlit as st
 
 from style import inject_css, inject_sidebar_brand, inject_footer
-from reim_excel_core import TEMPLATE_PATH, fill_excel_template
+import reim_excel_core
+
+TEMPLATE_PATH = getattr(
+    reim_excel_core,
+    "TEMPLATE_PATH",
+    os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "FORM_REIMBURSE_template.xlsx",
+    ),
+)
+fill_excel_template = getattr(reim_excel_core, "fill_excel_template", None)
 from reim_extract_core import (
     EXTRACTION_PROMPT,
     FLAZZ_PROMPT,
@@ -470,6 +480,11 @@ if st.session_state.extracted_items:
         ):
             with st.spinner("Membuat file Excel…"):
                 try:
+                    if fill_excel_template is None:
+                        raise RuntimeError(
+                            "Fungsi `fill_excel_template` tidak ditemukan di `reim_excel_core.py`. "
+                            "Pastikan file `reim_excel_core.py` di repositori GitHub tidak tertimpa file lain."
+                        )
                     st.session_state.reim_excel_bytes = fill_excel_template(
                         df,
                         TEMPLATE_PATH,
